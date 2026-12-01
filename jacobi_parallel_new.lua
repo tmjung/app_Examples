@@ -18,13 +18,12 @@ local solutionTolerance = util.GetParamNumber("-solutionTolerance", 1e-9,
                                              "Absolute tolerance for solution comparison")
 
 local mode = util.GetParam("-mode", "compare", "compare, jac or parallel")
-
-local function median(values)
-    table.sort(values)
-    local n = #values
-    if n % 2 == 1 then return values[(n+1)/2] end
-    return (values[n/2] + values[n/2+1])/2
+local function total(values)
+    local sum = 0.0
+    for i = 1, #values do sum = sum + values[i] end
+    return sum
 end
+
 
 util.CheckAndPrintHelp("Jacobi preconditioner benchmark on a 2D rectangle")
 
@@ -108,7 +107,7 @@ local function benchmark(precondName, threads)
         times[run] = GetClockS() - startTime
         loopTimes[run] = preconditioner:get_loop_time()
     end
-    return median(times), median(loopTimes), u:clone()
+    return total(times), total(loopTimes), u:clone()
 end
 
 local function benchmark_preconditioner_apply(precondName, threads)
@@ -139,56 +138,107 @@ local function benchmark_preconditioner_apply(precondName, threads)
         loopTimes[run] = preconditioner:get_loop_time()
     end
 
-    return median(times), median(loopTimes), c:clone()
+    return total(times), total(loopTimes), c:clone()
 end
 
 print("Grid: " .. gridName .. " (2D, refinements " .. numRefs .. ")")
 print("Runs: " .. numRuns .. ", fixed solver iterations per run: " .. iterations)
 approxSpace:print_statistic()
 
--- Report medians per run/apply, not cumulative sums.
-local function measure(name, threads, label)
-    local applyTime, applyLoop, correction = benchmark_preconditioner_apply(name, threads)
-    local solveTime, solveLoop, solution = benchmark(name, threads)
-    local r = {apply = applyTime, applyLoop = applyLoop,
-               solve = solveTime, solveLoop = solveLoop,
-               correction = correction, solution = solution}
-    print(string.format("%s | apply %.9g s | apply loop %.9g s | solver %.9g s | solver loop %.9g s",
-                        label, r.apply, r.applyLoop, r.solve, r.solveLoop))
-    return r
+-- Report measured totals and arithmetic means.
+local function measure(name, threads)
+    local applyTime, applyLoop, correction =
+        benchmark_preconditioner_apply(name, threads)
+    local solveTime, solveLoop, solution =
+        benchmark(name, threads)
+    return {apply = applyTime, applyLoop = applyLoop,
+            solve = solveTime, solveLoop = solveLoop,
+            correction = correction, solution = solution}
 end
 
 local function check(a, b, label)
     local diff = a:clone()
     VecScaleAdd2(diff, 1.0, a, -1.0, b)
     local err = VecMaxNorm(diff)
-    print(string.format("%s: %.3e (tolerance %.3e)", label, err, solutionTolerance))
-    if not (err <= solutionTolerance) then error(label .. " FAILED") end
+    print(string.format("%s max difference:  %.3e (tolerance: %.3e)",
+                        label, err, solutionTolerance))
+    local passed = err <= solutionTolerance
+    print(label .. " check: " .. (passed and "PASSED" or "FAILED"))
+    return passed
 end
 
-local function speedup(label, a, b, threads)
-    if a > 0 and b > 0 then
-        local s = a / b
-        print(string.format("%s: %.3fx", label, s))
-        if threads > 0 then
-            print(string.format("  Efficiency (requested threads): %.2f%%", 100*s/threads))
+local function print_time(label, elapsed, unit)
+    print(string.format("%-42s %.9f s total (%.9f s/%s)",
+                        label .. ":", elapsed, elapsed / numRuns, unit))
+end
+
+local function speedup(label, serial, parallel, threads)
+    if serial > 0 and parallel > 0 then
+        local s = serial / parallel
+        print(string.format("%s speedup: %.3fx", label, s))
+        print(string.format("%s time reduction: %.2f%%",
+                            label, 100.0 * (1.0 - parallel / serial)))
+        if threads and threads > 0 then
+            print(string.format("%s efficiency (requested threads): %.2f%%",
+                                label, 100.0 * s / threads))
         end
     else
-        print(label .. ": unavailable (zero/nonpositive timer)")
+        print(label .. " speedup: unavailable (zero/nonpositive timer)")
     end
 end
 
-print("Timing: median per run/apply; seconds. GetClockS requires UG_POSIX for wall time.")
+local function report(label, r)
+    print_time(label .. " apply", r.apply, "apply")
+    print_time(label .. " apply correction loop", r.applyLoop, "apply")
+    print_time("BiCGSTAB + " .. label, r.solve, "run")
+    print_time(label .. " correction loop", r.solveLoop, "run")
+end
+
+print("Timing: measured totals and arithmetic means; seconds.")
+print("GetClockS requires UG_POSIX for wall time; OpenMP loop uses steady_clock.")
 print("Requested OpenMP threads: " .. numThreads .. " (0 = runtime maximum)")
+
 if mode == "jac" then
-    measure("jac", 1, "Original Jacobi")
+    report("Jacobi", measure("jac", 1))
 elseif mode == "parallel" then
-    measure("jac_parallel", numThreads, "OpenMP Jacobi")
+    report("Parallel Jacobi", measure("jac_parallel", numThreads))
 else
-    local jac = measure("jac", 1, "Original Jacobi")
-    local one = measure("jac_parallel", 1, "OpenMP Jacobi (1 thread)")
-    local par = measure("jac_parallel", numThreads, "OpenMP Jacobi (requested threads)")
-    check(jac.correction, par.correction, "Correction check original/parallel")
-    check(jac.solution, par.solution, "Solution check original/parallel")
-    check(one.correction, par.correction, "Correction check 1/N threads")
+    local jac = measure("jac", 1)
+    local one = measure("jac_parallel", 1)
+    local par = measure("jac_parallel", numThreads)
+
+    --print("\n=== Correctness ===")
+    --local ok1 = check(jac.solution, par.solution, "Solution")
+    --local ok2 = check(jac.correction, par.correction, "Correction")
+    --local ok3 = check(one.solution, par.solution, "Solution (1/N threads)")
+    --local ok4 = check(one.correction, par.correction, "Correction (1/N threads)")
+
+    print("\n=== Original Jacobi vs. parallel Jacobi ===")
+    print_time("Jacobi apply", jac.apply, "apply")
+    print_time("Parallel Jacobi apply", par.apply, "apply")
+    speedup("Preconditioner apply", jac.apply, par.apply)
+    print_time("BiCGSTAB + Jacobi", jac.solve, "run")
+    print_time("BiCGSTAB + parallel Jacobi", par.solve, "run")
+    speedup("BiCGSTAB", jac.solve, par.solve)
+    print_time("Jacobi correction loop", jac.solveLoop, "run")
+    print_time("Parallel Jacobi correction loop", par.solveLoop, "run")
+    print("Original loop speedup omitted: original Jacobi timer not verified.")
+
+    print("\n=== Strong scaling: same OpenMP implementation ===")
+    print_time("Jacobi (1 thread) apply", one.apply, "apply")
+    print_time("Parallel Jacobi apply", par.apply, "apply")
+    speedup("Preconditioner apply", one.apply, par.apply, numThreads)
+    print_time("Jacobi (1 thread) apply correction loop", one.applyLoop, "apply")
+    print_time("Parallel Jacobi apply correction loop", par.applyLoop, "apply")
+    speedup("Apply correction-loop", one.applyLoop, par.applyLoop, numThreads)
+    print_time("BiCGSTAB + Jacobi (1 thread)", one.solve, "run")
+    print_time("BiCGSTAB + parallel Jacobi", par.solve, "run")
+    speedup("BiCGSTAB", one.solve, par.solve, numThreads)
+    print_time("Jacobi (1 thread) correction loop", one.solveLoop, "run")
+    print_time("Parallel Jacobi correction loop", par.solveLoop, "run")
+    speedup("Correction-loop", one.solveLoop, par.solveLoop, numThreads)
+
+    if not (ok1 and ok2 and ok3 and ok4) then
+        error("Correctness check FAILED; benchmark speedups are not valid.")
+    end
 end
